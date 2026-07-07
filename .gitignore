@@ -1,0 +1,33 @@
+# Build and simulation outputs
+build/
+sim/build/
+waves/
+*.vcd
+*.fst
+*.vvp
+simv
+c_model/odc_model
+*/c_model/odc_model
+*.out
+*.log
+
+# Compiled objects and shared libraries
+*.o
+*.so
+*.a
+
+# Python local environment
+.env
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Local editor/runtime metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.agents/
+.codex/
+.codex
+.nested_git_backup/

@@ -1,0 +1,179 @@
+--- /tmp/architecture_before.md	2026-06-04 17:06:10.133498630 +0900
++++ docs/architecture/architecture.md	2026-06-04 17:06:48.609411694 +0900
+@@ -87,15 +87,28 @@
+ A pixel transfer occurs when both `in_valid` and `in_ready` are high on the
+ same clock cycle.
+ 
+-For the first version, the compressor may keep `in_ready` low while computing
+-or outputting a compressed block. This keeps the control logic simple.
++For the first version, the compressor keeps `in_ready` high only when it can
++accept and safely store the next input pixel. `in_ready` is low while computing
++or outputting a compressed block. This prevents a new input pixel from
++overwriting the current block registers before the compressed output is
++accepted.
+ 
+ The first version uses the fixed `IMG_WIDTH` and `IMG_HEIGHT` counters as the
+ main source of frame length information. `in_frame_start` marks the beginning of
+ a frame. `in_frame_end` may be used as a debug or consistency check, but the
+-compressor does not depend on it to decide the final pixel. If `in_frame_end`
+-does not match the expected final pixel position, later RTL may flag an error,
+-but error handling is outside this first architecture.
++compressor does not depend on it to decide the final pixel.
++
++For the first version:
++
++- If `in_frame_end` arrives early, the compressor ignores it and continues until
++  the counter-based final pixel position is reached.
++- If `in_frame_end` arrives late or never arrives, the compressor still ends the
++  frame using the fixed `IMG_WIDTH` and `IMG_HEIGHT` counters.
++- If `in_frame_end` arrives at the expected final pixel, no special action is
++  needed beyond the normal counter-based end-of-frame flow.
++
++Later RTL may add an error flag for `in_frame_end` mismatch, but error handling
++is outside this first architecture.
+ 
+ ## 4. Output Stream Interface
+ 
+@@ -184,6 +197,9 @@
+ ### Beginner-Friendly Buffering Approach
+ 
+ The recommended first implementation uses one line buffer for the previous row.
++The line buffer is a small register array with combinational read. This means
++`line_buffer[x_count]` can be read in the same cycle that the lower-row pixel is
++accepted.
+ 
+ The flow is:
+ 
+@@ -221,6 +237,10 @@
+ This means a block becomes complete only after the lower-right pixel `p11` has
+ been accepted.
+ 
++This document assumes combinational line-buffer reads. If a future version uses
++a synchronous RAM for the line buffer, the FSM must add one or more wait states
++or prefetch cycles before `p00` and `p01` are used.
++
+ ## 7. Required Buffers and Registers
+ 
+ Suggested internal storage:
+@@ -258,6 +278,17 @@
+ write and understand in RTL than treating the whole line as one large packed
+ vector.
+ 
++For the first RTL version, implement this array as flip-flops or another
++small storage structure that supports combinational read:
++
++```text
++write upper row: line_buffer[x_count] <= in_pixel
++read lower row:  p00_reg <= line_buffer[x_count]
++```
++
++A synchronous single-port RAM is not assumed in this architecture because its
++read latency would require extra FSM states.
++
+ ## 8. Average Calculation Datapath
+ 
+ The average calculation datapath is:
+@@ -282,12 +313,19 @@
+ The calculation is intentionally simple:
+ 
+ ```text
+-sum_wire = p00_reg + p01_reg + p10_reg + p11_reg
++sum_wire = {2'b00, p00_reg}
++         + {2'b00, p01_reg}
++         + {2'b00, p10_reg}
++         + {2'b00, p11_reg}
++
+ avg_reg  = sum_wire[9:2]
+ ```
+ 
+ Since the maximum average is 255, the result fits in 8 bits.
+ 
++Each 8-bit pixel must be zero-extended to 10 bits before addition. This avoids
++accidental overflow from an RTL expression that is evaluated too narrowly.
++
+ Using `sum_wire` avoids a common RTL timing mistake. If `sum_reg` and `avg_reg`
+ are both assigned in the same clocked block with nonblocking assignments,
+ `avg_reg` would see the previous value of `sum_reg`, not the newly calculated
+@@ -345,11 +383,14 @@
+ 
+ - Clear counters.
+ - Clear internal valid flags.
++- Drive `in_ready` high when the compressor is ready to accept the first pixel
++  of a new frame.
+ - Wait for `in_frame_start` with a valid input pixel.
+ 
+ Next state:
+ 
+ - Go to `COLLECT_BLOCK` when the first frame pixel is accepted.
++- Stay in `IDLE` while no valid frame-start pixel has been accepted.
+ 
+ ### COLLECT_BLOCK
+ 
+@@ -362,9 +403,12 @@
+ - Store pixels from upper rows into `line_buffer`.
+ - On lower rows, read matching upper-row pixels from `line_buffer`.
+ - Capture `p00`, `p01`, `p10`, and `p11` when a complete 2x2 block is ready.
++- Keep `in_ready` high while the next pixel can be accepted.
+ 
+ Next state:
+ 
++- Stay in `COLLECT_BLOCK` after accepting a normal pixel that does not complete
++  a 2x2 block.
+ - Go to `COMPUTE_AVG` when all four pixels of a 2x2 block have been captured.
+ - Do not go directly to `FRAME_DONE` after receiving the final input pixel.
+   The final input pixel is normally the `p11` pixel of the final block, so the
+@@ -376,6 +420,7 @@
+ 
+ Actions:
+ 
++- Drive `in_ready` low.
+ - Calculate `sum_wire = p00 + p01 + p10 + p11`.
+ - Store `sum_wire` in `sum_reg`.
+ - Store `sum_wire[9:2]` in `avg_reg`.
+@@ -390,6 +435,7 @@
+ 
+ Actions:
+ 
++- Drive `in_ready` low.
+ - Drive `out_valid` high.
+ - Drive `out_data` with `avg_reg`.
+ - Assert `out_frame_start` if this is the first compressed block of the frame.
+@@ -408,13 +454,15 @@
+ Actions:
+ 
+ - Deassert `out_valid`.
+-- Hold or clear counters depending on the desired implementation.
+-- Wait until the design is ready to accept another frame.
++- Drive `in_ready` low for this cleanup cycle.
++- Clear counters and internal block-valid flags for the next frame.
+ 
+ Next state:
+ 
+-- Go to `IDLE` when the frame is complete and the module is ready for the next
+-  frame.
++- Go to `IDLE` on the next clock cycle.
++
++Because the interface has no separate software-controlled `start` signal,
++`IDLE` is responsible for waiting for the next `in_frame_start`.
+ 
+ ## 11. End-of-Frame Behavior
+ 
+@@ -603,12 +651,18 @@
+ - Use valid/ready handshaking on both input and output interfaces.
+ - Make sure `in_ready` is low when the compressor cannot accept new pixels.
+ - Make sure `out_valid` remains high until `out_ready` accepts the output.
++- Keep `in_ready` low in `COMPUTE_AVG`, `OUTPUT_BLOCK`, and `FRAME_DONE`.
++- Drive `in_ready` high in `IDLE` only when the compressor is ready for a new
++  frame-start pixel.
+ - Use a 10-bit combinational `sum_wire` and optionally register it into
+   `sum_reg`.
++- Zero-extend each 8-bit pixel to 10 bits before adding.
+ - Use `sum_wire[9:2]` for truncating division by 4 when updating `avg_reg`.
+ - Keep `out_frame_start` high only for the first output block transfer.
+ - Keep `out_frame_end` high only for the last output block transfer.
+ - Do not overwrite line-buffer data before it is used for the lower row.
++- Treat the first-version line buffer as a small register array with
++  combinational read.
+ - After receiving the final input pixel, still output the final compressed
+   block before entering `FRAME_DONE`.
+ - In simulation, test at least one small image such as 4x4 before testing 16x16
